@@ -22,4 +22,9 @@ designz-compose = { workspace = true }
 designz-format = { workspace = true }
 designz-pdf = { workspace = true }
 designz-mcp = { workspace = true }
+# `mcp`'s closed-app choice and the launcher of the desktop app beside the CLI.
+craft-control = { workspace = true, features = ["agents"] }
+craft-file-formats = { workspace = true }
+craft-image-codecs = { workspace = true }
+image = { workspace = true }
 serde_json = { workspace = true }
