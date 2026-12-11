@@ -29,13 +29,28 @@ pub struct TextAnchor {
     pub name: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CrossRef {
     /// The destination anchor (0 = unresolved, e.g. pasted without its destination).
     pub target: u64,
     /// Name of the format in [`Document::xref_formats`].
     pub format: String,
+    /// Text typed over the generated text (InDesign keeps a cross-reference's edited text until
+    /// it is updated): shown as is, except that each `<pageNum />` shows the destination's page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// The page last shown (for edited text whose destination is gone).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<String>,
+}
+
+/// The `<pageNum />` building block, as it appears in [`CrossRef::text`].
+pub const PAGE_NUM_BLOCK: &str = "<pageNum />";
+
+/// Edited cross-reference text with its page numbers filled in (quotes kept as typed).
+pub fn expand_edited(text: &str, page: &str) -> String {
+    text.replace(PAGE_NUM_BLOCK, page)
 }
 
 /// A cross-reference format: building blocks between literal text.
@@ -84,9 +99,10 @@ pub fn expand(definition: &str, v: &XrefValues) -> String {
     let mut rest = definition;
     while let Some(i) = rest.find('<') {
         out.push_str(&rest[..i]);
-        let Some(j) = rest[i..].find('>') else {
+        let Some(j) = tag_end(&rest[i..]) else {
             out.push_str(&rest[i..]);
-            return out;
+            rest = "";
+            break;
         };
         let tag = rest[i + 1..i + j].trim().trim_end_matches('/').trim();
         let name = tag.split_whitespace().next().unwrap_or("");
@@ -118,6 +134,20 @@ pub fn expand(definition: &str, v: &XrefValues) -> String {
     }
     out.push_str(rest);
     typographic_quotes(&out)
+}
+
+/// Byte index of the `>` that ends the tag starting at `s`, skipping quoted attribute values.
+/// An unterminated quote falls back to the first `>`, so only that malformed tag is affected.
+fn tag_end(s: &str) -> Option<usize> {
+    let mut in_quote = false;
+    for (k, c) in s.char_indices() {
+        match c {
+            '"' => in_quote = !in_quote,
+            '>' if !in_quote => return Some(k),
+            _ => {}
+        }
+    }
+    s.find('>')
 }
 
 /// Straight double quotes in format text become typographer's quotes.
@@ -198,7 +228,7 @@ impl Story {
         if n > 0 {
             let k = self.marks_before(XREF_MARK, pos);
             for i in 0..n {
-                self.xrefs.insert(k + i, Arc::new(CrossRef { target: 0, format: String::new() }));
+                self.xrefs.insert(k + i, Arc::new(CrossRef::default()));
             }
         }
         let n = text.matches(crate::index::INDEX_MARK).count();
@@ -250,7 +280,14 @@ impl Story {
             } else if mark == crate::endnotes::NOTE_MARK {
                 self.editorial.drain(k..(k + n).min(self.editorial.len()));
             } else {
+                let removed: std::collections::HashSet<_> = self.objects[k..(k + n).min(self.objects.len())].iter().map(|o| o.item.id).collect();
                 self.objects.drain(k..(k + n).min(self.objects.len()));
+                // A deleted caption cannot remain referenced by an image in this story.
+                for obj in &mut self.objects {
+                    if obj.caption_id.is_some_and(|id| removed.contains(&id)) {
+                        std::sync::Arc::make_mut(obj).caption_id = None;
+                    }
+                }
             }
         }
     }
@@ -268,7 +305,7 @@ impl Story {
         let n = self.text.matches(XREF_MARK).count();
         self.xrefs.truncate(n);
         while self.xrefs.len() < n {
-            self.xrefs.push(Arc::new(CrossRef { target: 0, format: String::new() }));
+            self.xrefs.push(Arc::new(CrossRef::default()));
         }
         let n = self.text.matches(crate::index::INDEX_MARK).count();
         self.index_refs.truncate(n);
@@ -310,6 +347,35 @@ impl Story {
 }
 
 impl Document {
+    /// The text a cross-reference to `target` in `format` generates, with each page number as
+    /// [`PAGE_NUM_BLOCK`] (the form saved text takes); `None` when the destination is gone.
+    pub fn generated_xref_text(&self, target: u64, format: &str) -> Option<String> {
+        let mut v = self.xref_values(target)?;
+        v.page = PAGE_NUM_BLOCK.into();
+        Some(expand(self.xref_format(format).map_or("<fullPara />", |f| f.definition.as_str()), &v))
+    }
+
+    /// Forget saved cross-reference text that is exactly what its format generates for its
+    /// destination, so it is generated again (and follows edits to the destination). Any other
+    /// saved text was typed over the generated text, or its destination is gone: it is kept as
+    /// shown.
+    pub fn drop_generated_xref_text(&mut self) {
+        let generated: Vec<(StoryId, usize)> = self
+            .stories
+            .iter()
+            .flat_map(|(sid, st)| st.xrefs.iter().enumerate().map(move |(k, x)| (*sid, k, x)))
+            .filter(|(_, _, x)| x.text.as_ref().is_some_and(|t| self.generated_xref_text(x.target, &x.format).as_ref() == Some(t)))
+            .map(|(sid, k, _)| (sid, k))
+            .collect();
+        for (sid, k) in generated {
+            if let Some(x) = self.story_mut(sid).and_then(|st| st.xrefs.get_mut(k)) {
+                let x = Arc::make_mut(x);
+                x.text = None;
+                x.page = None;
+            }
+        }
+    }
+
     /// (story, byte) of anchor `id`.
     pub fn find_anchor(&self, id: u64) -> Option<(StoryId, usize)> {
         if id == 0 {
@@ -344,6 +410,14 @@ impl Document {
 
     /// Values for the paragraph holding anchor `id` (page left empty: it needs composition).
     pub fn xref_values(&self, id: u64) -> Option<XrefValues> {
+        let cell = std::cell::OnceCell::new();
+        self.xref_values_with(id, &|| cell.get_or_init(|| self.number_starts()))
+    }
+
+    /// [`Document::xref_values`] with `starts`, where document-wide numbering starts, for a caller
+    /// that holds [`Document::number_starts`] already. It is asked for only when the destination
+    /// is numbered in a list that continues across stories.
+    pub fn xref_values_with<'s>(&self, id: u64, starts: &dyn Fn() -> &'s crate::numbering::NumberStarts) -> Option<XrefValues> {
         let (sid, pos) = self.find_anchor(id)?;
         let st = self.story(sid)?;
         let pi = st.para_at(pos);
@@ -351,15 +425,7 @@ impl Document {
         let r = ranges[pi].clone();
         let (pp, _) = self.styles.resolve_para(&st.paras[pi]);
         let para_num = match pp.list_type {
-            crate::ListType::Numbers if !r.is_empty() => {
-                // Count the run of numbered paragraphs before this one (empty ones have no number).
-                let n = (0..=pi)
-                    .rev()
-                    .take_while(|&k| self.styles.resolve_para(&st.paras[k]).0.list_type == crate::ListType::Numbers)
-                    .filter(|&k| ranges.get(k).is_some_and(|r| !r.is_empty()))
-                    .count();
-                pp.number_label(u32::try_from(n).unwrap_or(u32::MAX)).trim_end().to_string()
-            }
+            crate::ListType::Numbers if !r.is_empty() => self.paragraph_number(st, &ranges, pi, starts).trim_end().to_string(),
             _ => String::new(),
         };
         Some(XrefValues {
@@ -370,6 +436,65 @@ impl Document {
             chapter: self.chapter_label(),
             file_name: self.title.clone(),
         })
+    }
+
+    /// The label of numbered paragraph `pi` of `st` (`ranges` are its paragraphs), numbered as
+    /// composition numbers it ([`crate::ListCounter`]): through the story, so a paragraph outside
+    /// the list, an empty one or a table between numbered paragraphs doesn't restart the count.
+    /// Empty and tracked-deleted paragraphs take no number, nor does a table's own paragraph in the
+    /// default list. A named list counts its own paragraphs, after those of the stories before when
+    /// it continues across stories.
+    fn paragraph_number<'s>(
+        &self,
+        st: &Story,
+        ranges: &[std::ops::Range<usize>],
+        pi: usize,
+        starts: &dyn Fn() -> &'s crate::numbering::NumberStarts,
+    ) -> String {
+        let mut unnamed = crate::ListCounter::default();
+        let mut named: std::collections::HashMap<String, crate::ListCounter> = std::collections::HashMap::new();
+        let mut label = String::new();
+        // A story's paragraphs mostly repeat a few formats: the first few are resolved once each.
+        const KEPT: usize = 32;
+        let mut resolved: Vec<(&crate::story::ParaFormat, crate::ParaProps)> = Vec::new();
+        let deleted = st.deleted_paras(ranges);
+        for (k, r) in ranges.iter().enumerate().take(pi + 1) {
+            if r.is_empty() || deleted[k] {
+                continue;
+            }
+            let f = &st.paras[k];
+            let local;
+            let pp = match resolved.iter().position(|(g, _)| g.style == f.style && g.para == f.para) {
+                Some(i) => &resolved[i].1,
+                None if resolved.len() < KEPT => {
+                    resolved.push((f, self.styles.resolve_para(f).0));
+                    &resolved[resolved.len() - 1].1
+                }
+                None => {
+                    local = self.styles.resolve_para(f).0;
+                    &local
+                }
+            };
+            if pp.list_type != crate::ListType::Numbers {
+                continue;
+            }
+            let counter = if pp.list_name.is_empty() {
+                if st.para_table(k).is_some() {
+                    continue;
+                }
+                &mut unnamed
+            } else {
+                named.entry(pp.list_name.clone()).or_insert_with(|| {
+                    let continues = self.settings.lists.iter().any(|l| l.name == pp.list_name && l.continue_across_stories);
+                    if continues { starts().list(st.id, &pp.list_name) } else { Default::default() }
+                })
+            };
+            counter.advance(pp);
+            if k == pi {
+                label = pp.number_label_in(counter);
+            }
+        }
+        label
     }
 
     pub fn xref_format(&self, name: &str) -> Option<&XrefFormat> {
@@ -387,6 +512,30 @@ pub fn clean(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gt_inside_quoted_attribute_does_not_end_tag() {
+        let v = XrefValues { para: "Intro > the start".into(), ..Default::default() };
+        assert_eq!(expand("<partialPara delim=\">\" includeDelim=\"false\" />|", &v), "Intro |");
+    }
+
+    #[test]
+    fn unterminated_lt_still_gets_typographic_quotes() {
+        let v = XrefValues { para: "Intro".into(), ..Default::default() };
+        assert_eq!(expand("\"<paraText />\" <", &v), "\u{201C}Intro\u{201D} <");
+    }
+
+    #[test]
+    fn unterminated_quote_only_affects_its_own_tag() {
+        let v = XrefValues { para: "Intro > the start".into(), ..Default::default() };
+        let out = expand("<x a=\"b> <fullPara />", &v);
+        assert!(out.contains("Intro > the start"), "{out}");
+    }
+
+    #[test]
+    fn edited_text_fills_in_its_page_numbers() {
+        assert_eq!(expand_edited("p. <pageNum /> and <pageNum />", "4"), "p. 4 and 4");
+    }
 
     #[test]
     fn formats_expand() {
@@ -407,7 +556,7 @@ mod tests {
         let mut s = Story::with_text(StoryId(3), "Heading\nBody text.", Default::default());
         let a = s.insert_anchor(0, "Heading");
         assert_eq!(a >> 24, 3);
-        s.insert_xref(13, CrossRef { target: a, format: "Page Number".into() });
+        s.insert_xref(13, CrossRef { target: a, format: "Page Number".into(), ..Default::default() });
         s.check().unwrap();
         assert_eq!(s.anchor_pos(a), Some(0));
         s.insert(0, "New ");
