@@ -9,12 +9,18 @@ description = "DesignZ MCP server: JSON-RPC 2.0 over stdio, driving a running ap
 workspace = true
 
 [dependencies]
+craft-mcp-server = { workspace = true }
 designz-engine = { workspace = true }
 designz-render = { workspace = true }
 designz-tools = { workspace = true }
+craft-file-formats = { workspace = true }
 designz-geom = { workspace = true }
 serde_json = { workspace = true }
 log = { workspace = true }
+# `designz-cli mcp` in the open window: the shared live client and agent settings
+# (`craft-control`), and the challenge handshake of the window's control server (`craft-automation`).
+craft-control = { workspace = true, features = ["agents"] }
+craft-automation = { workspace = true, features = ["agents"] }
 
 [dev-dependencies]
-image = { workspace = true }
+image = { workspace = true, features = ["png"] }
