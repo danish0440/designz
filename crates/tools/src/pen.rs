@@ -2,7 +2,8 @@
 //! Enter/Esc (or switching tools) to finish an open path. Each anchor is its own undo step.
 //! Between paths, a click on a selected path's anchor deletes it and a click on its outline adds an
 //! anchor; clicking an end point of an open path continues that path from there (dragging from it
-//! first reshapes its direction lines). The cursor shows which.
+//! first reshapes its direction lines). Clicks on a selected object's text wrap outline add and
+//! delete its points the same way. The cursor shows which.
 
 use designz_doc::{ItemId, SpreadRef};
 use designz_geom::{BezPath, Point};
@@ -10,6 +11,7 @@ use serde_json::{Value, json};
 
 use crate::anchors::segment_at;
 use crate::select::anchor_at_in;
+use crate::wrap_anchors::{spread_point_of_item, wrap_anchor_at, wrap_params, wrap_segment_at};
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey, spread_json};
 
 #[derive(Default)]
@@ -33,6 +35,9 @@ pub struct PenTool {
     /// Continuing from the subpath's first anchor: `anchors` run in drawing order, the reverse
     /// of the path's, and new anchors go before its first one.
     from_start: bool,
+    /// The anchor the continued end point is joined to (drawing order): the segment a drag of the
+    /// end point's direction lines reshapes runs from it, not from the path's other end.
+    joined: Option<(Point, Point, Point)>,
 }
 
 /// An end point of an open path under canvas point `p`: (item, subpath, whether it is the last
@@ -81,6 +86,10 @@ enum Hover {
     Delete(u64, usize, usize),
     /// Add an anchor on a selected path's outline.
     Add(ItemId),
+    /// Delete anchor (subpath, anchor) of a selected object's text wrap outline.
+    WrapDelete(u64, usize, usize),
+    /// Add an anchor on a selected object's text wrap outline.
+    WrapAdd(ItemId),
     /// Continue subpath `.1` of open path `.0` from its last (`.2`) or first anchor.
     Continue(ItemId, usize, bool),
 }
@@ -104,10 +113,14 @@ impl PenTool {
             return Hover::Continue(id, si, at_end);
         }
         let ids = &cx.selection.items;
+        // The paths' own points first, then their text wrap outlines' points, then the outlines.
         if let Some((id, si, ai, None)) = anchor_at_in(cx, ids, p) {
             return Hover::Delete(id, si, ai);
         }
-        segment_at(cx, ids, p).map_or(Hover::Place, Hover::Add)
+        if let Some((id, si, ai, None)) = wrap_anchor_at(cx, ids, p) {
+            return Hover::WrapDelete(id, si, ai);
+        }
+        segment_at(cx, ids, p).map(Hover::Add).or_else(|| wrap_segment_at(cx, ids, p).map(Hover::WrapAdd)).unwrap_or(Hover::Place)
     }
 
     fn finish(&mut self) -> Vec<Action> {
@@ -120,6 +133,7 @@ impl PenTool {
         self.editing_end = false;
         self.end_moved = false;
         self.from_start = false;
+        self.joined = None;
         vec![]
     }
 
@@ -137,6 +151,13 @@ impl PenTool {
         // From the first anchor the anchors run backwards (handles swapped); new ones are added
         // before the first, so the path keeps its direction (and its arrowheads their ends).
         let (other, end) = if at_end { (at(first, false), at(last, false)) } else { (at(last, true), at(first, true)) };
+        // The anchor next to the end point, in drawing order too (the other end when there are two).
+        let joined = if at_end {
+            sp.anchors.len().checked_sub(2).and_then(|i| sp.anchors.get(i)).map(|a| at(a, false))
+        } else {
+            sp.anchors.get(1).map(|a| at(a, true))
+        };
+        self.joined = joined;
         self.path = Some(id.0);
         self.subpath = Some(si);
         self.spread = Some(loc.spread);
@@ -236,6 +257,15 @@ impl Tool for PenTool {
                     Hover::Add(id) => {
                         return vec![Action::Exec("path.addAnchor".into(), json!({"id": id.0, "at": [sp.x, sp.y], "tolerance": cx.tol(5.0)}))];
                     }
+                    Hover::WrapDelete(id, si, ai) => {
+                        let params = wrap_params(cx, json!({"id": id, "subpath": si, "anchor": ai}));
+                        return vec![Action::Exec("path.deleteAnchor".into(), params)];
+                    }
+                    Hover::WrapAdd(id) => {
+                        let at = spread_point_of_item(cx, id, ev.pos).unwrap_or(sp);
+                        let params = wrap_params(cx, json!({"id": id.0, "at": [at.x, at.y], "tolerance": cx.tol(5.0)}));
+                        return vec![Action::Exec("path.addAnchor".into(), params)];
+                    }
                     Hover::Place => {}
                 }
                 let p = self.snap_click(cx, snap_spread, sp, ev.mods.shift);
@@ -299,21 +329,40 @@ impl Tool for PenTool {
             return out;
         };
         let xf = cx.layout.xf(sr);
+        let blue = [79, 153, 255];
         if let Some(last) = self.anchors.last()
             && !self.dragging
         {
-            // Rubber band to the pointer.
-            out.push(Overlay::Line { a: xf * last.0, b: self.hover, color: [79, 153, 255], dashed: true });
+            // Rubber band to the pointer: the segment the next click would make, straight from
+            // a corner, curved out of a smooth point's direction line (#1438).
+            if (last.2 - last.0).hypot() > 1e-9 {
+                let mut path = BezPath::new();
+                path.move_to(xf * last.0);
+                path.curve_to(xf * last.2, self.hover, self.hover);
+                out.push(Overlay::Path { path, color: blue, dashed: true });
+            } else {
+                out.push(Overlay::Line { a: xf * last.0, b: self.hover, color: blue, dashed: true });
+            }
         }
         if self.path.is_none() && self.anchors.len() == 1 {
             let a = self.anchors[0];
-            out.push(Overlay::Line { a: xf * a.1, b: xf * a.2, color: [79, 153, 255], dashed: false });
+            out.push(Overlay::Line { a: xf * a.1, b: xf * a.2, color: blue, dashed: false });
         }
         if self.dragging
             && let Some(a) = self.anchors.last()
         {
-            out.push(Overlay::Line { a: xf * a.1, b: xf * a.2, color: [79, 153, 255], dashed: false });
-            let _ = BezPath::new();
+            // The direction line being dragged out, and the segment it shapes: from the previous
+            // anchor's out handle to the new anchor's in handle, live under the pointer (#1438). A
+            // continued end point being reshaped is joined to its neighbour in the path, not to
+            // the other end the anchors start with.
+            out.push(Overlay::Line { a: xf * a.1, b: xf * a.2, color: blue, dashed: false });
+            let prev = if self.editing_end { self.joined } else { self.anchors.len().checked_sub(2).and_then(|i| self.anchors.get(i)).copied() };
+            if let Some(prev) = prev {
+                let mut path = BezPath::new();
+                path.move_to(xf * prev.0);
+                path.curve_to(xf * prev.2, xf * a.1, xf * a.0);
+                out.push(Overlay::Path { path, color: blue, dashed: false });
+            }
         }
         // Guides are already canvas. Do not run them through the spread transform again.
         out.extend(self.guides.iter().cloned());
@@ -325,8 +374,8 @@ impl Tool for PenTool {
             Hover::Place => Cursor::Pen,
             Hover::Close => Cursor::PenClose,
             Hover::Continue(..) => Cursor::PenContinue,
-            Hover::Delete(..) => Cursor::PenDelete,
-            Hover::Add(_) => Cursor::PenAdd,
+            Hover::Delete(..) | Hover::WrapDelete(..) => Cursor::PenDelete,
+            Hover::Add(_) | Hover::WrapAdd(_) => Cursor::PenAdd,
         }
     }
 

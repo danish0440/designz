@@ -63,11 +63,14 @@ impl Tool for XformTool {
             PointerKind::Down => {
                 self.guides.clear();
                 self.start_rotation = None;
-                let Some(b) = cx.selection_bounds() else { return vec![] };
+                let Some(center) = (if self.id == "scale" { cx.selection_bounds().map(|b| b.center()) } else { cx.selection_transform_center() })
+                else {
+                    return vec![];
+                };
                 if self.id == "rotate" {
                     self.start_rotation = crate::snap::reference_rotation(cx);
                 }
-                self.drag = Some((b.center(), ev.pos));
+                self.drag = Some((center, ev.pos));
                 vec![Action::Begin(match self.id {
                     "rotate" => "Rotate".into(),
                     "scale" => "Scale".into(),
@@ -100,6 +103,7 @@ impl Tool for XformTool {
                                         x_edges: [false, false, false],
                                         y_edges: [false, false, false],
                                         exclude: &exclude,
+                                        exclude_guides: &[],
                                         copying: false,
                                         lengths: [None, None],
                                         angle: Some(resulting),
@@ -151,6 +155,7 @@ impl Tool for XformTool {
                                         x_edges,
                                         y_edges,
                                         exclude: &exclude,
+                                        exclude_guides: &[],
                                         copying: false,
                                         lengths: [length_on(x_edges, w, pad_x), length_on(y_edges, h, pad_y)],
                                         angle: None,
@@ -344,7 +349,13 @@ impl Tool for EyedropperTool {
             let p = cx.layout.to_spread(sr, ev.pos);
             return vec![Action::Exec("type.pickUpFormat".into(), json!({"frame": id.0, "point": [p.x, p.y]}))];
         }
-        vec![Action::Exec("object.matchAttributes".into(), json!({"from": id.0}))]
+        // With text selected, the text takes the object's fill colour, or its stroke colour when
+        // the Stroke box is in front.
+        let mut p = json!({"from": id.0});
+        if cx.stroke_in_front {
+            p["target"] = json!("stroke");
+        }
+        vec![Action::Exec("object.matchAttributes".into(), p)]
     }
     fn cursor(&self, _cx: &ToolContext, _p: Point, _m: Mods) -> Cursor {
         Cursor::Eyedropper
