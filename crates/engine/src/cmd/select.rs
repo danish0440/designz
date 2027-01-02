@@ -53,9 +53,14 @@ fn stacking(d: &Document, r: SpreadRef) -> Vec<ItemId> {
 }
 
 fn select_stacked(s: &mut Session, how: Step) -> Result<Value> {
+    let hidden = s.lays_out_hidden();
     let st = s.doc_mut()?;
     let cur = st.selection.items.first().and_then(|id| st.doc.find(*id).map(|l| (*id, l)));
-    let r = cur.as_ref().map(|(_, l)| l.spread).or_else(|| st.doc.spread_refs().next()).ok_or_else(|| bad("select", "no spread"))?;
+    let r = cur
+        .as_ref()
+        .map(|(_, l)| l.spread)
+        .or_else(|| st.doc.spread_refs().find(|r| st.lays_out(*r, hidden)))
+        .ok_or_else(|| bad("select", "no spread"))?;
     let order = stacking(&st.doc, r);
     if order.is_empty() {
         return ok();
@@ -133,7 +138,8 @@ fn convert_shape(s: &mut Session, p: &Value) -> Result<Value> {
     const ID: &str = "object.convertShape";
     let to = str_param(p, "to").ok_or_else(|| bad(ID, "`to` required"))?.to_string();
     let ids = targets(s, p)?;
-    let sides = s.prefs.polygon_sides;
+    // The preference as object.polygon takes it: 3–100 sides, whatever prefs.set was given.
+    let sides = s.prefs.polygon_sides.clamp(3, 100);
     let inset = s.prefs.star_inset;
     s.edit(|d, _| {
         let mut changed = 0;
